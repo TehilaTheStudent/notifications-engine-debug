@@ -191,10 +191,17 @@ func (c *notificationController) processResourceWithAPI(api api.API, resource me
 	apiNamespace := api.GetConfig().Namespace
 	notificationsState := NewStateFromRes(resource)
 
+	fmt.Println()
+	fmt.Println("🔔 ═══════════════════════════════════════════════════════════════")
+	fmt.Printf("🔔 PROCESSING RESOURCE: %s/%s\n", resource.GetNamespace(), resource.GetName())
+	fmt.Println("🔔 ═══════════════════════════════════════════════════════════════")
+
 	destinations := c.getDestinations(resource, api.GetConfig())
 	if len(destinations) == 0 {
+		fmt.Println("📭 No destinations found (no matching annotations) - skipping")
 		return resource.GetAnnotations(), nil
 	}
+	fmt.Printf("📬 Found %d trigger(s) with destinations\n", len(destinations))
 
 	un, err := c.toUnstructured(resource)
 	if err != nil {
@@ -202,8 +209,15 @@ func (c *notificationController) processResourceWithAPI(api api.API, resource me
 	}
 
 	for trigger, destinations := range destinations {
+		fmt.Println()
+		fmt.Printf("⚡ ─────────────────────────────────────────────────────────────\n")
+		fmt.Printf("⚡ EVALUATING TRIGGER: %s\n", trigger)
+		fmt.Printf("⚡ ─────────────────────────────────────────────────────────────\n")
+		fmt.Printf("   📍 Destinations: %v\n", destinations)
+
 		res, err := api.RunTrigger(trigger, un.Object)
 		if err != nil {
+			fmt.Printf("   ❌ ERROR executing trigger: %v\n", err)
 			logEntry.Errorf("Failed to execute condition of trigger %s: %v using the configuration in namespace %s", trigger, err, apiNamespace)
 			eventSequence.addWarning(fmt.Errorf("failed to execute condition of trigger %s: %w using the configuration in namespace %s", trigger, err, apiNamespace))
 		}
@@ -212,15 +226,34 @@ func (c *notificationController) processResourceWithAPI(api api.API, resource me
 		for _, cr := range res {
 			c.metricsRegistry.IncTriggerEvaluationsCounter(trigger, cr.Triggered)
 
+			fmt.Println()
+			fmt.Printf("   🎯 Condition Result:\n")
+			fmt.Printf("      • Key: %s\n", cr.Key)
+			fmt.Printf("      • Triggered (when): %v\n", cr.Triggered)
+			if cr.OncePer != "" {
+				fmt.Printf("      • OncePer evaluated to: \"%s\"\n", cr.OncePer)
+			} else {
+				fmt.Printf("      • OncePer: (not set)\n")
+			}
+			fmt.Printf("      • Templates: %v\n", cr.Templates)
+
 			if !cr.Triggered {
+				fmt.Printf("   🚫 WHEN condition is FALSE - will NOT send notification\n")
 				for _, to := range destinations {
 					notificationsState.SetAlreadyNotified(c.isSelfServiceConfigureApi(api), apiNamespace, trigger, cr, to, false)
 				}
 				continue
 			}
 
+			fmt.Printf("   ✅ WHEN condition is TRUE - checking if already notified...\n")
+
 			for _, to := range destinations {
+				stateKey := StateItemKey(c.isSelfServiceConfigureApi(api), apiNamespace, trigger, cr, to)
+				fmt.Printf("\n   📌 Destination: %s -> %s\n", to.Service, to.Recipient)
+				fmt.Printf("      • State key: %s\n", stateKey)
+
 				if changed := notificationsState.SetAlreadyNotified(c.isSelfServiceConfigureApi(api), apiNamespace, trigger, cr, to, true); !changed {
+					fmt.Printf("      🔁 ALREADY NOTIFIED - skipping (oncePer or previous notification)\n")
 					logEntry.Infof("Notification about condition '%s.%s' already sent to '%v' using the configuration in namespace %s", trigger, cr.Key, to, apiNamespace)
 					eventSequence.addDelivered(NotificationDelivery{
 						Trigger:         trigger,
@@ -228,14 +261,17 @@ func (c *notificationController) processResourceWithAPI(api api.API, resource me
 						AlreadyNotified: true,
 					})
 				} else {
+					fmt.Printf("      🚀 SENDING NOTIFICATION NOW!\n")
 					logEntry.Infof("Sending notification about condition '%s.%s' to '%v' using the configuration in namespace %s", trigger, cr.Key, to, apiNamespace)
 					if err := api.Send(un.Object, cr.Templates, to); err != nil {
+						fmt.Printf("      ❌ SEND FAILED: %v\n", err)
 						logEntry.Errorf("Failed to notify recipient %s defined in resource %s/%s: %v using the configuration in namespace %s",
 							to, resource.GetNamespace(), resource.GetName(), err, apiNamespace)
 						notificationsState.SetAlreadyNotified(c.isSelfServiceConfigureApi(api), apiNamespace, trigger, cr, to, false)
 						c.metricsRegistry.IncDeliveriesCounter(trigger, to.Service, false)
 						eventSequence.addError(fmt.Errorf("failed to deliver notification %s to %s: %w using the configuration in namespace %s", trigger, to, err, apiNamespace))
 					} else {
+						fmt.Printf("      ✅ SEND SUCCESS!\n")
 						logEntry.Debugf("Notification %s was sent using the configuration in namespace %s", to.Recipient, apiNamespace)
 						c.metricsRegistry.IncDeliveriesCounter(trigger, to.Service, true)
 						eventSequence.addDelivered(NotificationDelivery{
@@ -248,6 +284,12 @@ func (c *notificationController) processResourceWithAPI(api api.API, resource me
 			}
 		}
 	}
+
+	fmt.Println()
+	fmt.Println("🔔 ═══════════════════════════════════════════════════════════════")
+	fmt.Printf("🔔 FINISHED PROCESSING: %s/%s\n", resource.GetNamespace(), resource.GetName())
+	fmt.Println("🔔 ═══════════════════════════════════════════════════════════════")
+	fmt.Println()
 
 	return notificationsState.Persist(resource)
 }
